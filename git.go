@@ -15,6 +15,37 @@ const (
 	headRef = "HEAD"
 )
 
+// headAt returns the ref n first-parent commits below HEAD (HEAD itself when n is 0)
+func headAt(n int) string {
+	if n == 0 {
+		return headRef
+	}
+	return fmt.Sprintf("%s~%d", headRef, n)
+}
+
+// gitExitOK runs a git command used as a yes/no check: exit 0 is true, exit 1 is false, anything else is an error
+func gitExitOK(ctx context.Context, args ...string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // args are always hardcoded strings or resolved refs from internal callers
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+// gitCount runs a git command that prints a single integer (e.g. rev-list --count) and parses it
+func gitCount(ctx context.Context, args ...string) (int, error) {
+	out, err := gitStdout(ctx, args...)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(out)
+}
+
 // gitStdout runs a git command and returns its stdout
 func gitStdout(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // args are always hardcoded strings from internal callers
@@ -40,8 +71,8 @@ func runGitCommand(ctx context.Context, args ...string) error {
 // branchExists checks if a branch with the given name exists.
 // Uses git show-ref which is locale-independent (avoids parsing error messages).
 func branchExists(ctx context.Context, name string) bool {
-	cmd := exec.CommandContext(ctx, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+name) //nolint:gosec // name is controlled internally (timestamp-based backup name)
-	return cmd.Run() == nil
+	exists, _ := gitExitOK(ctx, "show-ref", "--verify", "--quiet", "refs/heads/"+name)
+	return exists
 }
 
 // createBackupBranch creates a branch from HEAD, retrying with a numeric suffix
@@ -101,15 +132,12 @@ func hasUncommittedChanges(ctx context.Context) (bool, error) {
 
 // gitHasChangesBetween returns true if there are changes between two refs.
 func gitHasChangesBetween(ctx context.Context, baseRef, headRef string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "diff", "--quiet", baseRef, headRef) //nolint:gosec // refs are internally computed HEAD~N strings
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return true, nil
-		}
+	// diff --quiet exits 0 when there are no changes and 1 when there are
+	same, err := gitExitOK(ctx, "diff", "--quiet", baseRef, headRef)
+	if err != nil {
 		return false, err
 	}
-	return false, nil
+	return !same, nil
 }
 
 // stashPushAndGetRef stashes uncommitted changes and returns the stash reference
@@ -126,13 +154,9 @@ func stashPushAndGetRef(ctx context.Context) (string, error) {
 
 // gitCommitCount returns the total number of commits in the current branch
 func gitCommitCount(ctx context.Context) (int, error) {
-	out, err := gitStdout(ctx, "rev-list", "--count", headRef)
+	n, err := gitCount(ctx, "rev-list", "--count", headRef)
 	if err != nil {
 		return 0, errors.New("cannot count commits (does HEAD exist?)")
-	}
-	n, err := strconv.Atoi(out)
-	if err != nil {
-		return 0, err
 	}
 	return n, nil
 }
@@ -154,37 +178,25 @@ func gitResolveRef(ctx context.Context, ref string) (string, error) {
 // gitCountCommitsAfter returns the number of commits strictly between hash and HEAD.
 // Returns an error if hash is not an ancestor of HEAD.
 func gitCountCommitsAfter(ctx context.Context, hash string) (int, error) {
-	cmd := exec.CommandContext(ctx, "git", "merge-base", "--is-ancestor", hash, headRef) //nolint:gosec // hash is a resolved SHA from gitResolveRef
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-			return 0, fmt.Errorf("commit %.8s is not an ancestor of HEAD", hash)
-		}
-		return 0, err
-	}
-	out, err := gitStdout(ctx, "rev-list", "--first-parent", "--count", hash+"..HEAD")
+	isAncestor, err := gitExitOK(ctx, "merge-base", "--is-ancestor", hash, headRef)
 	if err != nil {
 		return 0, err
 	}
-	n, err := strconv.Atoi(out)
-	if err != nil {
-		return 0, err
+	if !isAncestor {
+		return 0, fmt.Errorf("commit %.8s is not an ancestor of HEAD", hash)
 	}
-	return n, nil
+	return gitCount(ctx, "rev-list", "--first-parent", "--count", hash+"..HEAD")
 }
 
 // gitFindMergeCommitInTop returns the hash of the first merge commit found among the top count
 // commits from HEAD (first-parent only), or empty string if none exist.
 // Uses range HEAD~count..HEAD so only those exact commits are inspected, not all of history.
 func gitFindMergeCommitInTop(ctx context.Context, count int) (string, error) {
-	out, err := gitStdout(ctx, "log", "--first-parent", "--merges", "--format=%H",
-		fmt.Sprintf("%s~%d..%s", headRef, count, headRef))
+	out, err := gitStdout(ctx, "log", "--first-parent", "--merges", "--format=%H", headAt(count)+".."+headRef)
 	if err != nil {
 		return "", err
 	}
-	if out == "" {
-		return "", nil
-	}
+	// Empty output yields "" here, meaning no merge commit
 	return strings.SplitN(out, "\n", 2)[0], nil
 }
 
@@ -194,26 +206,15 @@ func gitGetCommitHashes(ctx context.Context, count int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	lines := strings.Split(out, "\n")
-	hashes := make([]string, 0, count)
-	for _, l := range lines {
-		if l != "" {
-			hashes = append(hashes, l)
-		}
-	}
-	return hashes, nil
+	return strings.Fields(out), nil
 }
 
 // gitLogCommits retrieves the list of commits that will be squashed.
 // skip offsets the starting point down from HEAD (0 = start at HEAD).
 func gitLogCommits(ctx context.Context, count, skip int) ([]CommitInfo, error) {
-	startRef := headRef
-	if skip > 0 {
-		startRef = fmt.Sprintf("%s~%d", headRef, skip)
-	}
 	// Format: short hash + tab + subject
 	// Use --first-parent to match HEAD~N traversal used by git reset
-	out, err := gitStdout(ctx, "log", "--first-parent", "-"+strconv.Itoa(count), "--format=%h\t%s", startRef)
+	out, err := gitStdout(ctx, "log", "--first-parent", "-"+strconv.Itoa(count), "--format=%h\t%s", headAt(skip))
 	if err != nil {
 		return nil, err
 	}
@@ -263,23 +264,18 @@ func listBackupBranches(ctx context.Context) ([]BackupBranch, error) {
 	if err != nil {
 		return nil, err
 	}
-	if out == "" {
-		return nil, nil
-	}
-	lines := strings.Split(out, "\n")
-	branches := make([]BackupBranch, 0, len(lines))
-	for _, line := range lines {
-		if line == "" {
+	var branches []BackupBranch
+	for line := range strings.SplitSeq(out, "\n") {
+		// gitStdout trims the whole output, so a last line with an empty subject loses its trailing tab and has 2 fields
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) < 2 {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 3)
-		if len(parts) >= 2 {
-			b := BackupBranch{Name: parts[0], CommitRef: parts[1]}
-			if len(parts) == 3 {
-				b.Subject = parts[2]
-			}
-			branches = append(branches, b)
+		b := BackupBranch{Name: parts[0], CommitRef: parts[1]}
+		if len(parts) == 3 {
+			b.Subject = parts[2]
 		}
+		branches = append(branches, b)
 	}
 	return branches, nil
 }

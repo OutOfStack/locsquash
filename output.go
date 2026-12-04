@@ -14,38 +14,31 @@ const (
 	colorCyan   = "\033[36m"
 )
 
-// stdoutIsTerminal checks if stdout is connected to a terminal
-func stdoutIsTerminal() bool {
-	fi, err := os.Stdout.Stat()
+// isTerminal checks if f is connected to a terminal
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
 	if err != nil {
 		return false
 	}
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
-// stderrIsTerminal checks if stderr is connected to a terminal
-func stderrIsTerminal() bool {
-	fi, err := os.Stderr.Stat()
-	if err != nil {
-		return false
+// paint wraps text with ANSI color codes if f is a terminal
+func paint(f *os.File, color, text string) string {
+	if !isTerminal(f) {
+		return text
 	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	return color + text + colorReset
 }
 
 // colorize wraps text with ANSI color codes if stdout is a terminal
 func colorize(color, text string) string {
-	if !stdoutIsTerminal() {
-		return text
-	}
-	return color + text + colorReset
+	return paint(os.Stdout, color, text)
 }
 
 // colorizeErr wraps text with ANSI color codes if stderr is a terminal
 func colorizeErr(color, text string) string {
-	if !stderrIsTerminal() {
-		return text
-	}
-	return color + text + colorReset
+	return paint(os.Stderr, color, text)
 }
 
 // printCommitList displays the commits that will be squashed

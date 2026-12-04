@@ -514,6 +514,19 @@ func TestCLI_ListBackupsMultiple(t *testing.T) {
 	}
 }
 
+// TestCLI_ListBackupsEmptySubject tests that a backup whose commit has an empty subject is still listed
+func TestCLI_ListBackupsEmptySubject(t *testing.T) {
+	tr := newTestRepo(t)
+	tr.git(t.Context(), "commit", "--allow-empty", "--allow-empty-message", "-m", "")
+	tr.git(t.Context(), "branch", "locsquash/backup-20260101-000000")
+
+	out := tr.runCLISuccess("-list-backups")
+
+	if !strings.Contains(out, "Found 1 backup branch") || !strings.Contains(out, "locsquash/backup-20260101-000000") {
+		t.Errorf("expected the empty-subject backup to be listed, got: %s", out)
+	}
+}
+
 // TestCLI_ListBackupsNoNRequired tests that -list-backups works without -n flag
 func TestCLI_ListBackupsNoNRequired(t *testing.T) {
 	tr := newTestRepo(t)
