@@ -116,23 +116,20 @@ func main() {
 
 			// SkipCount = commits above ref that get cherry-picked back
 			info.SkipCount = d
-
-			if info.SkipCount+info.SquashCount >= totalCommits {
-				fatalf("Error: -from ref resolves to skipping %d commits. With -n %d, this would consume all %d commits (at least one must remain as a base).",
-					info.SkipCount, input.SquashCount, totalCommits)
-			}
 		} else if n, parseErr := strconv.Atoi(input.From); parseErr == nil {
 			// Integer form: -from N means skip N commits from the top (SkipCount = N)
 			if n < 0 {
 				fatalf("Error: -from: integer value must be non-negative")
 			}
 			info.SkipCount = n
-			if info.SkipCount+info.SquashCount >= totalCommits {
-				fatalf("Error: repository has %d commits; -from %d + -n %d would consume all commits (at least one commit must remain as the base).",
-					totalCommits, n, input.SquashCount)
-			}
 		} else {
 			fatalf("Error: -from: %q is not a valid commit ref or non-negative integer", input.From)
+		}
+
+		// Both -from forms must leave at least one commit below the squash range
+		if info.SkipCount+info.SquashCount >= totalCommits {
+			fatalf("Error: repository has %d commits; -from skipping %d + -n %d would consume all commits (at least one commit must remain as the base).",
+				totalCommits, info.SkipCount, input.SquashCount)
 		}
 	}
 
@@ -153,8 +150,11 @@ func main() {
 	if err != nil {
 		fatalf("Error checking git status: %v", err)
 	}
+	// Preview modes print the plan and exit without touching the repository
+	preview := input.DryRun || input.PrintRecovery
+
 	if info.Dirty && !input.AllowStash {
-		if input.DryRun || input.PrintRecovery {
+		if preview {
 			fmt.Fprintln(os.Stderr, colorizeErr(colorYellow, "Warning: uncommitted changes detected. Preview may not reflect a clean working tree; use -stash to simulate a clean state."))
 		} else {
 			fatalf("Error: uncommitted changes detected. Commit/stash them or rerun with -stash.")
@@ -180,7 +180,10 @@ func main() {
 	}
 	info.RecentDate = strings.TrimSpace(recentDate)
 
-	info.BackupName = "locsquash/backup-" + time.Now().UTC().Format("20060102-150405")
+	// BackupName stays empty when no backup will be created, which recoveryHint relies on
+	if !input.NoBackup {
+		info.BackupName = "locsquash/backup-" + time.Now().UTC().Format("20060102-150405")
+	}
 
 	// Check net changes in the squash range only (excluding skip commits above it)
 	hasChanges, err := gitHasChangesBetween(ctx, info.squashBaseRef(), info.squashTopRef())
@@ -205,7 +208,7 @@ func main() {
 		info.printRecovery()
 	}
 
-	if info.DryRun || info.PrintRecovery {
+	if preview {
 		return
 	}
 
@@ -237,8 +240,6 @@ func main() {
 		}
 		info.BackupName = createdName
 		fmt.Printf("Created backup branch: %s (recovery point)\n", colorize(colorGreen, info.BackupName))
-	} else {
-		info.BackupName = "" // Clear so recoveryHint knows no backup exists
 	}
 
 	// If commits above squash range exist, hard reset past them first so soft reset lands correctly
@@ -303,19 +304,10 @@ func recoveryHint(backupName string) string {
 	return "\nRecovery: git reset --hard " + backupName
 }
 
-// isTerminal checks if stdin is connected to a terminal
-func isTerminal() bool {
-	fi, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeCharDevice != 0
-}
-
 // promptConfirm asks the user for confirmation and returns true if they confirm.
 // If stdin is not a terminal (e.g., piped input), it aborts with an error
 func promptConfirm() bool {
-	if !isTerminal() {
+	if !isTerminal(os.Stdin) {
 		fatalf("Error: stdin is not a terminal. Use -y to skip confirmation in non-interactive mode.")
 	}
 	fmt.Print("Proceed? [y/N] ")
